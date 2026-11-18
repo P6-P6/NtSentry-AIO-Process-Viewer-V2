@@ -12,7 +12,7 @@ license = "MIT"
 eframe = { version = "0.37", default-features = false, features = ["accesskit", "default_fonts", "glow", "persistence"] }
 egui_extras = "0.37"
 serde = { version = "1", features = ["derive"] }
-tray-icon = "0.26"
+tray-icon = { version = "0.26", default-features = false }
 serde_json = "1"
 sha2 = "0.10"
 windows-sys = { version = "0.59", features = [
