@@ -284,7 +284,7 @@ fn processes() -> Vec<Proc> {
         p(8012, 4012, "ntsentry.exe", "C:\\Tools\\NtSentry\\ntsentry.exe", USER, 0.6, 72.1, 14, 600)
             .session(1)
             .sig(Sig::Unsigned)
-            .about("NtSentry AIO Process Viewer", "", "0.1.0"),
+            .about("NtSentry AIO Process Viewer V2", "", "2.0.0"),
     ]
 }
 

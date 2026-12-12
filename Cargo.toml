@@ -1,8 +1,8 @@
 [package]
 name = "ntsentry"
-version = "0.1.0"
+version = "2.0.0"
 edition = "2024"
-description = "NtSentry AIO Process Viewer: Windows tamper detection, system inventory and confirmed process actions"
+description = "NtSentry AIO Process Viewer V2: Windows tamper detection, system inventory and confirmed process actions"
 license = "MIT"
 
 # A standalone package, not a member of any enclosing workspace.

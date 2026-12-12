@@ -12,7 +12,7 @@ use ntsentry::signature::SignatureCache;
 use ntsentry::storage::{DataDir, write_new};
 use ntsentry::{integrity_monitor, inventory, module_audit, persistence_audit};
 
-const HELP: &str = "NtSentry AIO Process Viewer\n\n\
+const HELP: &str = "NtSentry AIO Process Viewer V2\n\n\
 No arguments: open the dashboard.\n\
 --minimized                  open the dashboard minimized (used by the sign-in entry)\n\
 --demo                       open the dashboard on made-up data, for screenshots; nothing is scanned or changed\n\
@@ -52,7 +52,7 @@ fn main() {
         return;
     }
     let mut viewport = egui::ViewportBuilder::default()
-        .with_title("NtSentry AIO Process Viewer")
+        .with_title("NtSentry AIO Process Viewer V2")
         .with_inner_size([1400.0, 880.0])
         .with_min_inner_size([900.0, 560.0])
         .with_icon(std::sync::Arc::new(tray::window_icon()));
