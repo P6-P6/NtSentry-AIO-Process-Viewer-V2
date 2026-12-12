@@ -15,6 +15,7 @@ use ntsentry::{integrity_monitor, inventory, module_audit, persistence_audit};
 const HELP: &str = "NtSentry AIO Process Viewer\n\n\
 No arguments: open the dashboard.\n\
 --minimized                  open the dashboard minimized (used by the sign-in entry)\n\
+--demo                       open the dashboard on made-up data, for screenshots; nothing is scanned or changed\n\
 --scan NEW.json              run every scan and write the reports to a new file\n\
 --capture-baseline NEW.json  capture the ntdll baseline and write the outcome to a new file\n\n\
 Data directory: %NTSENTRY_DATA% or %LOCALAPPDATA%\\NtSentry.\n\
@@ -23,7 +24,18 @@ Output files are never overwritten.";
 fn main() {
     // Elevated runs see every process, as in Task Manager; otherwise a no-op.
     ntsentry::system::enable_debug_privilege();
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    if args.len() == 1 && args[0] == "--demo" {
+        args.clear();
+        // A separate data folder: the demo never reads or adds to the real
+        // findings log, settings or quarantine, and writes no log of its own.
+        // Set before any thread starts.
+        let folder = std::env::temp_dir().join("NtSentry-demo");
+        unsafe {
+            std::env::set_var(ntsentry::demo::ENV, "1");
+            std::env::set_var(ntsentry::storage::DATA_DIR_ENV, &folder);
+        }
+    }
     let data = match DataDir::default_location() {
         Ok(d) => d,
         Err(e) => {

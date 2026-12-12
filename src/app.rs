@@ -915,11 +915,21 @@ impl Dashboard {
         if let Some(w) = warning {
             app.note(w);
         }
-        app.note(format!("Data folder: {}", app.data.root.display()));
+        app.note(app.data_folder_label());
         if app.settings.scan_on_open {
             app.scan_all();
         }
         app
+    }
+
+    /// Where settings and logs are kept. Demo mode keeps them in a throwaway
+    /// folder whose path holds the Windows user name, so it is not shown.
+    fn data_folder_label(&self) -> String {
+        if ntsentry::demo::enabled() {
+            "Demo mode: made-up data. Nothing on this PC is scanned or changed.".into()
+        } else {
+            format!("Data folder: {}", self.data.root.display())
+        }
     }
 
     fn note(&mut self, message: impl Into<String>) {
@@ -3064,12 +3074,13 @@ impl Dashboard {
                 self.confirm_archive = false;
             }
         }
+        let data_folder = self.data_folder_label();
         egui::Window::new("About NtSentry").open(&mut self.show_about).collapsible(false).show(ctx, |ui| {
             ui.label(format!("Version {}", env!("CARGO_PKG_VERSION")));
             ui.label("Tamper detection, system inventory and confirmed process actions for Windows.");
             ui.label("Scans never write to process memory, change protections, or restore bytes.");
             ui.label("Process actions (end, suspend, quarantine) and startup changes run only after you confirm them, and are logged.");
-            ui.label(format!("Data folder: {}", self.data.root.display()));
+            ui.label(data_folder);
         });
         egui::Window::new("How to use").open(&mut self.show_help).default_width(520.0).show(ctx, |ui| {
             ui.label("• Findings (top) lists everything the scans found, most severe first. NEW marks findings that were not in the previous scan.");

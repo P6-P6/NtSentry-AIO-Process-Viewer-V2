@@ -103,13 +103,14 @@ impl Worker {
         let (scan_out, scan_notify) = (outbox.clone(), notify.clone());
         let (icon_out, icon_notify) = (outbox.clone(), notify.clone());
         let live_data = data.clone();
+        let demo = crate::demo::enabled();
         std::thread::Builder::new()
             .name("ntsentry-scan".into())
-            .spawn(move || run_scans(data, scan_inbox, scan_out, scan_notify))
+            .spawn(move || if demo { run_demo_scans(scan_inbox, scan_out, scan_notify) } else { run_scans(data, scan_inbox, scan_out, scan_notify) })
             .expect("spawn scan thread");
         std::thread::Builder::new()
             .name("ntsentry-live".into())
-            .spawn(move || run_live(live_data, live_inbox, outbox, notify))
+            .spawn(move || if demo { run_demo_live(live_inbox, outbox, notify) } else { run_live(live_data, live_inbox, outbox, notify) })
             .expect("spawn live thread");
         std::thread::Builder::new()
             .name("ntsentry-icons".into())
@@ -314,6 +315,50 @@ fn run_live(data: DataDir, inbox: Receiver<LiveCommand>, outbox: Sender<Event>, 
                 }
                 Event::ActionDone { ok, message }
             }
+        };
+        if outbox.send(event).is_err() {
+            break;
+        }
+        notify();
+    }
+}
+
+/// Demo mode: the same commands, answered with made-up data from [`crate::demo`].
+/// Nothing is scanned, logged or changed.
+fn run_demo_scans(inbox: Receiver<Command>, outbox: Sender<Event>, notify: Arc<dyn Fn() + Send + Sync>) {
+    use crate::demo;
+    let send = |event: Event| {
+        let ok = outbox.send(event).is_ok();
+        notify();
+        ok
+    };
+    while let Ok(command) = inbox.recv() {
+        let event = match command {
+            Command::ScanIntegrity { .. } => Event::Integrity(demo::integrity_report()),
+            Command::ScanProcesses => Event::Processes(demo::process_report()),
+            Command::SweepNtdll => Event::Report(demo::sweep_report()),
+            Command::ScanModules => Event::Report(demo::module_report()),
+            Command::ScanPersistence => Event::Report(demo::persistence_report()),
+            Command::CaptureBaseline => Event::BaselineCaptured(Err(demo::REFUSED.into())),
+            Command::ArchiveBaseline => Event::BaselineArchived(Err(demo::REFUSED.into())),
+        };
+        if !send(event) || !send(Event::Finished) {
+            break;
+        }
+    }
+}
+
+fn run_demo_live(inbox: Receiver<LiveCommand>, outbox: Sender<Event>, notify: Arc<dyn Fn() + Send + Sync>) {
+    use crate::demo;
+    let mut tick = 0u64;
+    while let Ok(command) = inbox.recv() {
+        tick += 1;
+        let event = match command {
+            LiveCommand::RefreshProcesses => Event::Live(Ok(demo::snapshot(tick))),
+            LiveCommand::RefreshConnections => Event::Connections(Ok(demo::connections(tick))),
+            LiveCommand::CollectInventory => Event::Inventory(demo::inventory(tick)),
+            LiveCommand::ProcessDetails { identity, path } => Event::ProcessDetails(demo::process_details(identity, &path)),
+            LiveCommand::Act(_) => Event::ActionDone { ok: false, message: demo::REFUSED.into() },
         };
         if outbox.send(event).is_err() {
             break;

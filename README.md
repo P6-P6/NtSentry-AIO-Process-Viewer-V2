@@ -2,6 +2,17 @@
 
 A Windows utility that looks for signs of userland tampering and shows them, together with a full system inventory, in an egui dashboard for a person to review. Scans are read-only: they never write to process memory, change page protection, or restore ("unhook") bytes. The only changes the program makes are process actions and startup entry switches that you confirm.
 
+## Screenshots
+
+These were taken in demo mode (`ntsentry.exe --demo`). The programs, user, paths and findings are made up, and the flagged entries are staged to show what each kind of finding looks like.
+
+![Processes and findings](docs/screenshots/1-processes.png)
+
+| | |
+|---|---|
+| ![Process tree](docs/screenshots/2-process-tree.png) **Process tree** | ![Services](docs/screenshots/3-services.png) **Services** |
+| ![Startup entries](docs/screenshots/4-startup.png) **Startup entries** | ![Connections](docs/screenshots/5-connections.png) **Connections** |
+
 ## The dashboard
 
 - **Menu bar:** File (exports, data folder, findings log), Edit (copy, open file location), View (refresh, pause, filters, zoom, theme), Scan, Baseline, Settings, Help.
@@ -180,6 +191,12 @@ Headless use (output files are never overwritten):
 ```powershell
 ntsentry.exe --scan NEW-report.json
 ntsentry.exe --capture-baseline NEW-capture.json
+```
+
+Demo mode opens the dashboard on made-up processes, services, startup entries, connections and findings, for screenshots and walkthroughs. Nothing on the PC is listed or scanned for the tables, every action is refused, and settings live in a separate `NtSentry-demo` folder under `%TEMP%`, so the real findings log, settings and quarantine are never read or changed:
+
+```powershell
+ntsentry.exe --demo
 ```
 
 The live-system tests write baselines and quarantine entries only into fresh temporary folders and remove them afterwards. One test alters a *stored baseline file* to confirm tampering is detected. The control tests suspend, resume and end only a `cmd.exe` child that the test starts itself. No test writes to any process's memory.

@@ -11,6 +11,7 @@
 compile_error!("ntsentry inspects Windows images and processes; build it for a Windows target.");
 
 pub mod autostart;
+pub mod demo;
 pub mod dialogs;
 pub mod driver_audit;
 pub mod eventlog;
