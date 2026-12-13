@@ -119,6 +119,8 @@ impl DataDir {
     }
 
     fn append_log_rotating(&self, scan: &str, findings: &[Finding], limit: u64) -> Result<(), String> {
+        static LOG_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _lock = LOG_LOCK.lock().map_err(|_| "Findings log serialization is unavailable")?;
         fs::create_dir_all(&self.root).map_err(|e| format!("Cannot create {}: {e}", self.root.display()))?;
         if fs::metadata(self.findings_log()).is_ok_and(|m| m.len() >= limit) {
             let stamp = crate::winutil::now_unix();

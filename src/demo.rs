@@ -4,7 +4,7 @@
 //! actions are refused, so no real process, service or file is ever touched.
 //! The user, computer name and paths are invented; none come from this PC.
 
-use crate::findings::{Finding, ScanReport, Severity, sort_findings};
+use crate::findings::{Coverage, Finding, ScanReport, Severity, sort_findings};
 use crate::integrity_monitor::{self, IntegrityReport};
 use crate::inventory::{
     AutorunInfo, ConnectionTraffic, FileDetails, ModuleInfo, NetworkConnection, ProcessDetails, ProcessIdentity, ProcessInfo,
@@ -284,7 +284,7 @@ fn processes() -> Vec<Proc> {
         p(8012, 4012, "ntsentry.exe", "C:\\Tools\\NtSentry\\ntsentry.exe", USER, 0.6, 72.1, 14, 600)
             .session(1)
             .sig(Sig::Unsigned)
-            .about("NtSentry AIO Process Viewer V2", "", "2.0.0"),
+            .about("NtSentry AIO Process Viewer V3", "", "3.0.0"),
     ]
 }
 
@@ -444,25 +444,33 @@ pub fn integrity_report() -> IntegrityReport {
 
 fn report(kind: &str, summary: String, mut findings: Vec<Finding>) -> ScanReport {
     sort_findings(&mut findings);
-    ScanReport { kind: kind.into(), scanned_unix: now_unix(), duration_ms: 950, summary, findings }
+    ScanReport { kind: kind.into(), scanned_unix: now_unix(), duration_ms: 950, summary, findings, coverage: None }
 }
 
 pub fn sweep_report() -> ScanReport {
     let m = integrity_monitor::SWEEP_MODULE;
-    let summary = "ntdll sweep: 41 processes compared, 3 modified (1 with hooks not explained as the program's own code), 4 not readable, 0 on another ntdll build, lsass.exe skipped (credential store)".to_string();
-    report(
+    let coverage = Coverage { total: 48, checked: 40, partial: 1, unreadable: 4, excluded: 3, unsupported: 0 };
+    let summary = "ntdll sweep: 41 processes compared, 3 modified; 40 complete, 1 partial, 4 not readable, 3 excluded (including lsass), 0 unsupported; 39 native and 2 WOW64 images".to_string();
+    let sampled = "Only a 64-byte prefix of each resolved target was sampled; matching bytes and signatures do not establish that the whole process is safe";
+    let redirect = |pid: u32, name: &str, severity: Severity, label: &str, detail: String| {
+        let mut finding = Finding::new(m, severity, format!("pid {pid} {name}"), format!("ntdll functions redirected into {label}"))
+            .detail(detail)
+            .bytes(0x9F1A0, "4C8BD1B8280000".into(), "E9DB7B0A800000".into());
+        finding.limitations.push(sampled.into());
+        finding
+    };
+    let mut report = report(
         integrity_monitor::SWEEP_KIND,
         summary.clone(),
         vec![
-            Finding::new(m, Severity::Info, "pid 4630 msedge.exe", "ntdll functions redirected into msedge.dll (the program's own signed code)")
-                .detail("4 ntdll function(s) jump into msedge.dll (first target 0x7FF9A1C24410): NtMapViewOfSection, NtOpenFile, NtCreateFile, NtOpenProcess."),
-            Finding::new(m, Severity::Info, "pid 5786 Discord.exe", "ntdll functions redirected into Discord.exe (the program's own signed code)")
-                .detail("2 ntdll function(s) jump into Discord.exe (first target 0x7FF6D2018830): NtMapViewOfSection, NtCreateFile."),
-            Finding::new(m, Severity::Medium, "pid 7788 tool_helper.exe", "ntdll functions redirected into unbacked memory")
-                .detail("3 ntdll function(s) jump into memory not backed by a file (first target 0x1F4A0010000): NtQuerySystemInformation, NtReadVirtualMemory, NtOpenProcess."),
+            redirect(4380, "msedge.exe", Severity::Low, "msedge.dll", "into C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\131.0.2903.86\\msedge.dll (Microsoft Corporation, valid signature on disk; target memory has not been verified). Sampled target prefix matches the signed file. First target 0x7FF9A1C24410. Functions: NtMapViewOfSection, NtOpenFile, NtCreateFile, NtOpenProcess".into()),
+            redirect(5786, "Discord.exe", Severity::Low, "Discord.exe", "into the process's own image C:\\Users\\demo\\AppData\\Local\\Discord\\app-1.0.9183\\Discord.exe (Discord Inc., valid signature on disk; target memory has not been verified). Self-instrumentation is common in browsers and Electron apps. Sampled target prefix matches the signed file. First target 0x7FF6D2018830. Functions: NtMapViewOfSection, NtCreateFile".into()),
+            redirect(7788, "tool_helper.exe", Severity::Medium, "unbacked memory", "into executable memory that is not backed by any file. No file-backed target prefix is available. First target 0x1F4A0010000. Functions: NtQuerySystemInformation, NtReadVirtualMemory, NtOpenProcess".into()),
             Finding::new(m, Severity::Info, "process snapshot", "ntdll sweep summary").detail(summary),
         ],
-    )
+    );
+    report.coverage = Some(coverage);
+    report
 }
 
 pub fn module_report() -> ScanReport {

@@ -59,6 +59,7 @@ pub fn assess(
 }
 
 pub fn scan(processes: &[ProcessRecord], cache: &mut SignatureCache, dirs: &KnownDirs) -> ScanReport {
+    cache.begin_scan();
     let started = Instant::now();
     let mut findings = Vec::new();
     let (mut inspected, mut unreadable, mut modules_seen) = (0, 0, 0);
@@ -94,6 +95,8 @@ pub fn scan(processes: &[ProcessRecord], cache: &mut SignatureCache, dirs: &Know
     );
     sort_findings(&mut findings);
     ScanReport {
+        coverage: Some(crate::findings::Coverage { total: processes.len(), checked: inspected, unreadable,
+            excluded: processes.len().saturating_sub(inspected + unreadable), ..Default::default() }),
         kind: KIND.into(),
         scanned_unix: now_unix(),
         duration_ms: started.elapsed().as_millis(),

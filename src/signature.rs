@@ -231,11 +231,13 @@ pub fn signature_info(path: &str) -> Result<SignatureInfo, String> {
     }
 }
 
-/// Signature results keyed by lower-cased path, reused until the file's size or
-/// modification time changes. Shared by every scan so each file is verified once.
+/// Signature results keyed by path AND file content. Preserving file size and
+/// timestamps cannot reuse a previous valid result. A read lock is held through
+/// hashing and verification; cache failures are never reused as assurance.
 #[derive(Default)]
 pub struct SignatureCache {
-    entries: std::collections::HashMap<String, (u64, Option<std::time::SystemTime>, Option<SignatureInfo>)>,
+    entries: std::collections::HashMap<String, (String, Option<SignatureInfo>)>,
+    observed: std::collections::HashSet<String>,
     /// Lookups answered from the cache since creation.
     pub hits: usize,
 }
@@ -245,21 +247,59 @@ impl SignatureCache {
         Self::default()
     }
 
+    /// Each scan takes one content-verified signature snapshot per file. Reset
+    /// the snapshot at every scan boundary, even when metadata is unchanged.
+    pub fn begin_scan(&mut self) { self.observed.clear(); }
+
     /// `None` when the file could not be checked at all.
     pub fn get(&mut self, path: &str) -> Option<SignatureInfo> {
-        let meta = std::fs::metadata(path).ok();
-        let size = meta.as_ref().map_or(0, |m| m.len());
-        let modified = meta.as_ref().and_then(|m| m.modified().ok());
         let key = path.to_lowercase();
-        if let Some((s, m, sig)) = self.entries.get(&key)
-            && *s == size
-            && *m == modified
+        if self.observed.contains(&key) {
+            self.hits += 1;
+            return self.entries.get(&key).and_then(|(_, result)| result.clone());
+        }
+        use std::os::windows::fs::OpenOptionsExt;
+        let _parent = crate::securefs::PinnedPath::parent(std::path::Path::new(path)).ok();
+        let _file = std::fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(path).ok()?;
+        let fingerprint = crate::winutil::sha256_file(path).ok()?;
+        if let Some((hash, sig)) = self.entries.get(&key)
+            && *hash == fingerprint
         {
             self.hits += 1;
+            self.observed.insert(key);
             return sig.clone();
         }
         let sig = signature_info(path).ok();
-        self.entries.insert(key, (size, modified, sig.clone()));
+        self.entries.insert(key, (fingerprint, sig.clone()));
+        self.observed.insert(path.to_lowercase());
         sig
+    }
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+    #[test]
+    fn preserving_size_and_time_does_not_preserve_valid_signature_cache() {
+        let root = crate::storage::tests::scratch_dir("signature-content");
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("copy.dll");
+        std::fs::copy(crate::integrity_monitor::ntdll_path().unwrap(), &path).unwrap();
+        let text = path.to_string_lossy();
+        let before = std::fs::metadata(&path).unwrap();
+        let mut cache = SignatureCache::new();
+        assert_eq!(cache.get(&text).unwrap().state, SignatureState::Valid);
+        let mut bytes = std::fs::read(&path).unwrap();
+        let section = crate::pe::PeImage::parse(&bytes).unwrap().executable_sections().next().unwrap().raw_offset as usize;
+        bytes[section + 32] ^= 0x40;
+        std::fs::write(&path, bytes).unwrap();
+        let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_times(std::fs::FileTimes::new().set_modified(before.modified().unwrap())).unwrap();
+        drop(file);
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), before.len());
+        cache.begin_scan();
+        assert_eq!(cache.get(&text).unwrap().state, SignatureState::Invalid);
+        assert_eq!(cache.hits, 0);
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

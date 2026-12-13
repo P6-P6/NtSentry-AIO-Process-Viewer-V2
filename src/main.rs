@@ -12,7 +12,7 @@ use ntsentry::signature::SignatureCache;
 use ntsentry::storage::{DataDir, write_new};
 use ntsentry::{integrity_monitor, inventory, module_audit, persistence_audit};
 
-const HELP: &str = "NtSentry AIO Process Viewer V2\n\n\
+const HELP: &str = "NtSentry AIO Process Viewer V3\n\n\
 No arguments: open the dashboard.\n\
 --minimized                  open the dashboard minimized (used by the sign-in entry)\n\
 --demo                       open the dashboard on made-up data, for screenshots; nothing is scanned or changed\n\
@@ -25,6 +25,17 @@ fn main() {
     // Elevated runs see every process, as in Task Manager; otherwise a no-op.
     ntsentry::system::enable_debug_privilege();
     let mut args: Vec<String> = std::env::args().skip(1).collect();
+    if args.as_slice() == ["--install-helper"] {
+        let (code, text) = match ntsentry::install::install() { Ok(text) => (0, text), Err(error) => (1, error) };
+        unsafe { windows_sys::Win32::UI::WindowsAndMessaging::MessageBoxW(std::ptr::null_mut(), ntsentry::winutil::wide(&text).as_ptr(),
+            ntsentry::winutil::wide("NtSentry V3 installer").as_ptr(), windows_sys::Win32::UI::WindowsAndMessaging::MB_OK); }
+        std::process::exit(code);
+    }
+    if let [flag, request] = args.as_slice()
+        && flag == "--protected-action"
+    {
+        std::process::exit(ntsentry::broker::run(request));
+    }
     if args.len() == 1 && args[0] == "--demo" {
         args.clear();
         // A separate data folder: the demo never reads or adds to the real
@@ -52,7 +63,7 @@ fn main() {
         return;
     }
     let mut viewport = egui::ViewportBuilder::default()
-        .with_title("NtSentry AIO Process Viewer V2")
+        .with_title("NtSentry AIO Process Viewer V3")
         .with_inner_size([1400.0, 880.0])
         .with_min_inner_size([900.0, 560.0])
         .with_icon(std::sync::Arc::new(tray::window_icon()));
@@ -110,6 +121,9 @@ fn cli(args: &[String], data: &DataDir) -> Result<(), String> {
                 data.append_log(&report.kind, &report.findings)?;
             }
             let body = serde_json::json!({
+                "schema_version": 2,
+                "tool": "ntsentry",
+                "version": env!("CARGO_PKG_VERSION"),
                 "integrity": integrity,
                 "processes": processes,
                 "ntdll_sweep": sweep,

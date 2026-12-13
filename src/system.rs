@@ -34,7 +34,7 @@ pub type SystemResult<T> = Result<T, String>;
 
 /// A process is identified by PID plus creation time, so a reused PID is never
 /// mistaken for the process that was observed earlier.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 pub struct ProcessIdentity {
     pub pid: u32,
     /// FILETIME creation timestamp; zero means unavailable.
@@ -91,7 +91,7 @@ pub struct FileDetails {
     pub product_name: String,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ServiceInfo {
     pub name: String,
     pub display_name: String,
@@ -579,6 +579,18 @@ impl Monitor {
 
 /// Modules loaded in a process. The PID and creation time are re-checked first,
 /// so a PID reused by another process is refused.
+fn module_snapshot(pid: u32) -> SystemResult<OwnedHandle> {
+    for attempt in 0..8 {
+        let handle = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid) };
+        if !handle.is_null() && handle != INVALID_HANDLE_VALUE { return Ok(OwnedHandle(handle)); }
+        if unsafe { windows_sys::Win32::Foundation::GetLastError() } != windows_sys::Win32::Foundation::ERROR_BAD_LENGTH {
+            return Err(last_error("Module snapshot"));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2 + attempt * 2));
+    }
+    Err("Module list kept changing during eight snapshot attempts".into())
+}
+
 pub fn process_modules(identity: &ProcessIdentity) -> SystemResult<Vec<ModuleInfo>> {
     unsafe {
         let process = OwnedHandle::checked(
@@ -592,10 +604,7 @@ pub fn process_modules(identity: &ProcessIdentity) -> SystemResult<Vec<ModuleInf
         if is_credential_store(&image_path(process.0)) {
             return Err("Not inspected: lsass.exe holds sign-in secrets, and reading its memory trips Windows credential protection".into());
         }
-        let snapshot = OwnedHandle::checked(
-            CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, identity.pid),
-            "Module snapshot",
-        )?;
+        let snapshot = module_snapshot(identity.pid)?;
         let mut entry: MODULEENTRY32W = zeroed();
         entry.dwSize = size_of::<MODULEENTRY32W>() as u32;
         let mut items = Vec::new();
@@ -830,6 +839,25 @@ pub fn stop_service(name: &str) -> SystemResult<()> {
             }
         }
         Ok(())
+    }
+}
+
+/// Starts an ordinary service only after explicit protected-helper approval.
+pub fn start_service(name: &str) -> SystemResult<()> {
+    unsafe {
+        let (_manager, service) = open_service(name, SERVICE_START | SERVICE_QUERY_STATUS)?;
+        let status = service_status(&service)?;
+        if status.dwServiceType & SERVICE_DRIVER != 0 { return Err("Driver startup is refused".into()); }
+        if status.dwCurrentState == SERVICE_RUNNING { return Ok(()); }
+        if StartServiceW(service.0, 0, null()) == 0 { return Err(last_error("Start service")); }
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let status = service_status(&service)?;
+            if status.dwCurrentState == SERVICE_RUNNING { return Ok(()); }
+            if status.dwCurrentState == SERVICE_STOPPED { return Err(format!("Service stopped during startup (Windows error {})", status.dwWin32ExitCode)); }
+            if Instant::now() >= deadline { return Err("Service has not reported running after 15 seconds".into()); }
+            std::thread::sleep(Duration::from_millis(100));
+        }
     }
 }
 

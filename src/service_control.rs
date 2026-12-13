@@ -12,8 +12,9 @@ use crate::system::{self, ServiceInfo, ServiceStart};
 use std::path::Path;
 use windows_sys::Win32::System::Services::SERVICE_WIN32_SHARE_PROCESS;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ServiceOp {
+    Start,
     Stop,
     Disable,
     EnableAutomatic,
@@ -26,7 +27,7 @@ const BOOT_NO_QUARANTINE: &str = "Boot drivers cannot be quarantined: Windows ma
 const SHARED_NO_QUARANTINE: &str = "Services hosted by svchost share a file with other services, so it cannot be quarantined";
 
 fn is_boot(s: &ServiceInfo) -> bool {
-    s.start_type == "Boot"
+    matches!(s.start_type.as_str(), "Boot" | "System")
 }
 
 fn is_shared_host(s: &ServiceInfo) -> bool {
@@ -37,6 +38,7 @@ fn is_shared_host(s: &ServiceInfo) -> bool {
 /// Whether the operation would change anything for this item.
 pub fn applies(op: ServiceOp, s: &ServiceInfo) -> bool {
     match op {
+        ServiceOp::Start => !s.is_driver() && s.state == "Stopped" && s.start_type != "Disabled",
         ServiceOp::Stop => s.state == "Running",
         ServiceOp::Disable => s.start_type != "Disabled",
         ServiceOp::EnableAutomatic | ServiceOp::EnableManual => s.start_type == "Disabled",
@@ -48,6 +50,7 @@ pub fn applies(op: ServiceOp, s: &ServiceInfo) -> bool {
 /// The signature check needs the file, so it runs in [`apply`].
 pub fn refusal(op: ServiceOp, s: &ServiceInfo) -> Option<&'static str> {
     match op {
+        ServiceOp::Start if s.is_driver() => Some("Drivers are never started by this tool"),
         ServiceOp::Disable if is_boot(s) => Some(BOOT_NO_DISABLE),
         ServiceOp::Quarantine if is_boot(s) => Some(BOOT_NO_QUARANTINE),
         ServiceOp::Quarantine if is_shared_host(s) => Some(SHARED_NO_QUARANTINE),
@@ -79,6 +82,10 @@ pub fn apply(data: &DataDir, target: &ServiceInfo, op: ServiceOp) -> Result<Stri
         return Err(reason.to_string());
     }
     match op {
+        ServiceOp::Start => {
+            system::start_service(&current.name)?;
+            Ok(format!("Started the {label}"))
+        }
         ServiceOp::Stop => {
             system::stop_service(&current.name)?;
             Ok(format!("Stopped the {label}"))
@@ -115,6 +122,44 @@ fn quarantine_item(data: &DataDir, s: &ServiceInfo, label: &str) -> Result<Strin
     let entry = quarantine::quarantine_service_file(data, &path, label, &signature.summary())
         .map_err(|e| format!("It was stopped and disabled, but quarantine failed: {e}"))?;
     Ok(format!("Stopped and disabled the {label} and quarantined {path} (entry {})", entry.id))
+}
+
+/// Only protected helper callers use this path; the store is independently
+/// verified and the journal has already been flushed before this function runs.
+pub(crate) fn apply_protected(store: &crate::vault::Vault, target: &ServiceInfo, op: ServiceOp, approved_hash: &str) -> Result<String, String> {
+    let current = system::list_services(target.is_driver())?.into_iter().find(|s| s.name == target.name).ok_or("Service no longer exists")?;
+    if current.binary_path != target.binary_path || current.start_type != target.start_type || current.service_type != target.service_type {
+        return Err("Service configuration changed after approval; no change made".into());
+    }
+    if let Some(reason) = refusal(op, &current) { return Err(reason.into()); }
+    if op != ServiceOp::Quarantine { return apply(&DataDir::at(store.path()), &current, op); }
+    let path = image_path_from_command(&current.binary_path).ok_or("Cannot resolve service image")?;
+    quarantine::own_file_refusal(&path).map_or(Ok(()), Err)?;
+    let signature = signature_info(&path)?;
+    if is_microsoft_own(&signature) { return Err("Microsoft's own files are not quarantined".into()); }
+    if crate::winutil::sha256_file(&path)? != approved_hash { return Err("Service file changed after approval".into()); }
+    system::stop_service(&current.name)?;
+    let result = (|| {
+        system::set_service_start(&current.name, ServiceStart::Disabled)?;
+        let entry = store.quarantine(&path, &format!("service {}", current.name), &signature.summary(), Some(current.clone()), approved_hash)?;
+        Ok(format!("Stopped, disabled and quarantined {} (entry {})", current.name, entry.id))
+    })();
+    if let Err(error) = &result
+        && Path::new(&path).exists() {
+            let rollback = restore_start_configuration(&current);
+            return Err(format!("Quarantine failed: {error}. Startup configuration rollback: {rollback:?}. A previously running service remains stopped; use recovery review"));
+    }
+    result
+}
+
+pub(crate) fn restore_start_configuration(before: &ServiceInfo) -> Result<(), String> {
+    let current = system::list_services(before.is_driver())?.into_iter().find(|s| s.name == before.name).ok_or("Recorded service no longer exists")?;
+    if current.binary_path != before.binary_path || current.service_type != before.service_type { return Err("Service now points at a different image; recovery refused".into()); }
+    let start = match before.start_type.as_str() {
+        "Automatic" => ServiceStart::Automatic, "Manual" => ServiceStart::Manual, "Disabled" => ServiceStart::Disabled,
+        _ => return Err("Boot/system startup configuration is never rewritten by recovery".into()),
+    };
+    system::set_service_start(&before.name, start)
 }
 
 #[cfg(test)]

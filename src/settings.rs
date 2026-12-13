@@ -117,7 +117,10 @@ impl Default for Settings {
             light_theme: false,
             zoom: 1.0,
             window: None,
-            hidden_columns: BTreeMap::from([("processes".to_string(), vec!["Command line".to_string()])]),
+            hidden_columns: BTreeMap::from([
+                ("processes".to_string(), vec!["Command line".to_string()]),
+                ("findings".to_string(), ["Module", "RVA", "Expected", "Observed", "Detail"].map(String::from).to_vec()),
+            ]),
             sorts: BTreeMap::new(),
             last_tab: "Processes".into(),
         }

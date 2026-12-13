@@ -128,13 +128,9 @@ pub fn explain(f: &Finding) -> Explanation {
         }
         "ntdll_sweep" => match f.severity {
             _ if has("summary") => general(f),
-            Severity::Info => e(
-                "This program changes its own copy of ntdll and points the changes at its own signed code. Browsers and apps built on Chromium or Electron do this to sandbox themselves.",
-                "Nothing to do.",
-            ),
-            Severity::Low => e(
-                "ntdll in this process was hooked by a signed module from Program Files or Windows. Antivirus, anti-cheat, overlays and accessibility tools do this.",
-                "Fine if you recognise the module in the detail. If not, look it up.",
+            Severity::Info | Severity::Low => e(
+                "ntdll redirects into a module with a valid signature on disk. Security tools and browser sandboxes can do this, but the signature does not verify the module's live memory or prove that this redirect is safe.",
+                "Check which module owns the target and whether its software explains the redirect. A shared folder or valid signature alone is not an explanation.",
             ),
             _ if has("unbacked") => e(
                 "ntdll in this process jumps into memory that does not belong to any file. Some programs place small trampolines like this; injected malware does too.",
@@ -263,7 +259,7 @@ mod tests {
     fn known_findings_get_specific_help() {
         assert!(explain(&f("integrity_monitor", Severity::High, "Possible inline hook at NtOpenProcess: memory differs from baseline")).meaning.contains("Security tools"));
         assert!(explain(&f("process_inventory", Severity::High, "svchost.exe is running from an unexpected location")).meaning.contains("disguise"));
-        assert!(explain(&f("ntdll_sweep", Severity::Info, "ntdll functions redirected into app.exe")).meaning.contains("sandbox"));
+        assert!(explain(&f("ntdll_sweep", Severity::Low, "ntdll functions redirected into app.exe")).meaning.contains("live memory"));
         assert!(explain(&f("persistence_audit", Severity::Medium, "Startup entry runs a .vbs script")).meaning.contains("script"));
         assert!(explain(&f("module_audit", Severity::High, "Signed process loaded an unsigned DLL")).meaning.contains("side-loading"));
         assert!(explain(&f("driver_audit", Severity::Medium, "Known-abusable driver is loaded: RTCore64.sys")).meaning.contains("bring your own"));

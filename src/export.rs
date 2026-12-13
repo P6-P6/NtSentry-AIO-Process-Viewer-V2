@@ -22,10 +22,12 @@ pub fn csv<S: AsRef<str>>(headers: &[&str], rows: impl IntoIterator<Item = Vec<S
 
 pub fn findings_csv(findings: &[Finding]) -> String {
     csv(
-        &["Severity", "Module", "Subject", "Finding", "RVA", "Expected", "Observed", "Detail", "Observed (UTC)"],
+        &["Severity", "Evidence basis", "Limitations", "Module", "Subject", "Finding", "RVA", "Expected", "Observed", "Detail", "Observed (UTC)"],
         findings.iter().map(|f| {
             vec![
                 f.severity.label().to_string(),
+                f.confidence.label().into(),
+                f.limitations.join("; "),
                 f.module.clone(),
                 f.subject.clone(),
                 f.title.clone(),

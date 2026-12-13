@@ -3,6 +3,19 @@
 
 use serde::{Deserialize, Serialize};
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Confidence {
+    #[default]
+    Heuristic,
+    DirectObservation,
+}
+
+impl Confidence {
+    pub fn label(self) -> &'static str {
+        match self { Self::Heuristic => "Rule-based indicator", Self::DirectObservation => "Observed bytes" }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum Severity {
     Info,
@@ -29,6 +42,10 @@ impl Severity {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Finding {
+    #[serde(default)]
+    pub confidence: Confidence,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub limitations: Vec<String>,
     /// `integrity_monitor` or `process_inventory`.
     pub module: String,
     pub severity: Severity,
@@ -51,6 +68,8 @@ pub struct Finding {
 impl Finding {
     pub fn new(module: &str, severity: Severity, subject: impl Into<String>, title: impl Into<String>) -> Self {
         Finding {
+            confidence: Confidence::Heuristic,
+            limitations: Vec::new(),
             module: module.into(),
             severity,
             subject: subject.into(),
@@ -75,6 +94,7 @@ impl Finding {
     }
 
     pub fn bytes(mut self, offset: u64, expected: String, observed: String) -> Self {
+        self.confidence = Confidence::DirectObservation;
         self.offset = Some(offset);
         self.expected = Some(expected);
         self.observed = Some(observed);
@@ -105,6 +125,8 @@ impl Finding {
 /// Result of a scan that only produces findings (persistence, modules, ntdll sweep).
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct ScanReport {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub coverage: Option<Coverage>,
     /// Log kind: `persistence`, `modules`, `ntdll_sweep`.
     pub kind: String,
     pub scanned_unix: u64,
@@ -112,6 +134,17 @@ pub struct ScanReport {
     /// One line for the dashboard summary.
     pub summary: String,
     pub findings: Vec<Finding>,
+}
+
+/// Mutually exclusive categories. Partial reads never count as complete checks.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Coverage {
+    pub total: usize,
+    pub checked: usize,
+    pub partial: usize,
+    pub unreadable: usize,
+    pub excluded: usize,
+    pub unsupported: usize,
 }
 
 /// Highest severity first, then by subject and offset, so the UI and logs read the same way.

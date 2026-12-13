@@ -333,6 +333,7 @@ impl ProcessInventory {
     }
 
     pub fn scan(&mut self, cache: &mut SignatureCache) -> ProcessReport {
+        cache.begin_scan();
         let started = Instant::now();
         let hits_before = cache.hits;
         let mut report = ProcessReport { scanned_unix: now_unix(), ..Default::default() };

@@ -16,7 +16,7 @@ use crate::findings::{Finding, Severity, sort_findings};
 use crate::pe::{Export, ImageIdentity, OverrideSite, PeImage, unrelocate};
 use crate::signature::{SignatureInfo, SignatureState, signature_info};
 use crate::storage::{DataDir, write_new};
-use crate::winutil::{device_path_to_dos, dos_devices, from_wide, hex, now_unix, sha256_hex, system_directory, wide};
+use crate::winutil::{device_path_to_dos, from_wide, hex, now_unix, sha256_hex, system_directory, wide};
 use serde::{Deserialize, Serialize};
 use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
@@ -254,7 +254,7 @@ fn read_own_memory(addr: usize, len: usize) -> (Vec<u8>, Vec<(usize, usize)>) {
 
 /// Copies `len` bytes at `addr` from a process opened with `PROCESS_VM_READ`,
 /// page by page on failure; unreadable ranges are zero-filled and returned.
-fn read_process_memory(process: windows_sys::Win32::Foundation::HANDLE, addr: usize, len: usize) -> (Vec<u8>, Vec<(usize, usize)>) {
+pub(crate) fn read_process_memory(process: windows_sys::Win32::Foundation::HANDLE, addr: usize, len: usize) -> (Vec<u8>, Vec<(usize, usize)>) {
     let mut out = vec![0u8; len];
     let mut unreadable = Vec::new();
     let mut read = 0usize;
@@ -910,8 +910,6 @@ fn compare_file_with_baseline(obs: &Observation, b: &Baseline, findings: &mut Ve
 
 pub const SWEEP_MODULE: &str = "ntdll_sweep";
 pub const SWEEP_KIND: &str = "ntdll_sweep";
-const MAX_UNDECODED_PER_PROCESS: usize = 8;
-const MAX_LISTED_FUNCTIONS: usize = 24;
 
 /// Where an inline hook's first instruction sends execution.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -966,22 +964,18 @@ pub fn grade_hook_owner(
     match owner {
         HookOwner::Image(path) => {
             let file = path.rsplit('\\').next().unwrap_or(path).to_string();
-            let own_dir = process_path
-                .and_then(|p| p.rsplit_once('\\'))
-                .map(|(dir, _)| format!("{}\\", dir.to_lowercase()));
-            let own_code = own_dir.is_some_and(|d| path.to_lowercase().starts_with(&d));
             let state = signature.map(|s| s.state);
             let signed_by = signature.filter(|s| s.state == SignatureState::Valid).map(|s| s.signer.clone()).unwrap_or_default();
             match state {
-                Some(SignatureState::Valid) if own_code => (
-                    Severity::Info,
+                Some(SignatureState::Valid) if process_path.is_some_and(|host| path.eq_ignore_ascii_case(host)) => (
+                    Severity::Low,
                     file,
-                    format!("into the program's own signed code ({signed_by}); browsers and Electron apps sandbox themselves this way"),
+                    format!("into the process's own image {path} ({signed_by}, valid signature on disk; target memory has not been verified). Self-instrumentation is common in browsers and Electron apps"),
                 ),
                 Some(SignatureState::Valid) if matches!(owner_class, Some(PathClass::Windows | PathClass::ProgramFiles)) => {
-                    (Severity::Low, file, format!("into signed module {path} ({signed_by})"))
+                    (Severity::Low, file, format!("into {path} ({signed_by}, valid signature on disk; target memory has not been verified)"))
                 }
-                Some(SignatureState::Valid) => (Severity::Medium, file, format!("into signed module {path} ({signed_by}) outside Program Files and Windows")),
+                Some(SignatureState::Valid) => (Severity::Medium, file, format!("into {path} ({signed_by}, valid signature on disk) outside Program Files and Windows; target memory has not been verified")),
                 Some(SignatureState::Unsigned) => (Severity::High, file, format!("into unsigned module {path}")),
                 Some(SignatureState::Untrusted) => (Severity::High, file, format!("into {path}, whose signature is not trusted")),
                 Some(SignatureState::Invalid) => (Severity::High, file, format!("into {path}, whose signature does not verify")),
@@ -997,7 +991,7 @@ pub fn grade_hook_owner(
     }
 }
 
-fn hook_owner(process: windows_sys::Win32::Foundation::HANDLE, address: u64, devices: &[(String, String)]) -> HookOwner {
+pub(crate) fn hook_owner(process: windows_sys::Win32::Foundation::HANDLE, address: u64, devices: &[(String, String)]) -> HookOwner {
     use windows_sys::Win32::System::Memory::VirtualQueryEx;
     use windows_sys::Win32::System::ProcessStatus::K32GetMappedFileNameW;
     let mut info: MEMORY_BASIC_INFORMATION = unsafe { zeroed() };
@@ -1018,207 +1012,12 @@ fn hook_owner(process: windows_sys::Win32::Foundation::HANDLE, address: u64, dev
     HookOwner::Image(device_path_to_dos(&from_wide(&buffer[..len as usize]), devices))
 }
 
-struct OwnerGroup {
-    severity: Severity,
-    label: String,
-    reason: String,
-    functions: Vec<String>,
-    first: (u32, String, String),
-    target: u64,
+/// Cross-process comparisons use independently verified native/WOW64 files and
+/// each process's actual module addresses, rather than the dashboard's mapping.
+pub fn sweep_processes(processes: &[(u32, String)], cache: &mut crate::signature::SignatureCache,
+    dirs: &crate::process_inventory::KnownDirs) -> crate::findings::ScanReport {
+    crate::code_audit::scan(processes, cache, dirs)
 }
-
-/// Compares ntdll's executable sections in other processes with the copy in this
-/// process. ntdll is mapped at the same address in every process of a boot and its
-/// pages stay shared until written, so any difference is a modification made after
-/// load. Each hook's jump target is decoded and attributed to the module (or
-/// anonymous memory) that owns it, so a program sandboxing itself is not reported
-/// like foreign code. Processes are opened with query and read rights only.
-pub fn sweep_processes(
-    processes: &[(u32, String)],
-    cache: &mut crate::signature::SignatureCache,
-    dirs: &crate::process_inventory::KnownDirs,
-) -> crate::findings::ScanReport {
-    use windows_sys::Win32::System::Threading::{
-        OpenProcess, PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_READ,
-    };
-    let started = Instant::now();
-    let mut findings = Vec::new();
-    let reference = map_ntdll().and_then(|m| {
-        let identity = PeImage::parse_mapped(&m.image)?.identity;
-        Ok((identity, m))
-    });
-    let (identity, mapped) = match reference {
-        Ok(r) => r,
-        Err(e) => {
-            findings.push(Finding::new(SWEEP_MODULE, Severity::High, "ntdll.dll", "Cross-process sweep could not start").detail(e));
-            return crate::findings::ScanReport {
-                kind: SWEEP_KIND.into(),
-                scanned_unix: now_unix(),
-                duration_ms: started.elapsed().as_millis(),
-                summary: "ntdll sweep: could not read the reference copy".into(),
-                findings,
-            };
-        }
-    };
-    let pe = PeImage::parse_mapped(&mapped.image).expect("parsed above");
-    let exports = pe.exports().unwrap_or_default();
-    let sections: Vec<(String, u32, usize)> = pe
-        .executable_sections()
-        .map(|s| (s.name.clone(), s.virtual_address, s.comparable_len() as usize))
-        .collect();
-    let devices = dos_devices();
-    let own = std::process::id();
-    let (mut compared, mut denied, mut other_build, mut differing, mut foreign) = (0usize, 0usize, 0usize, 0usize, 0usize);
-    let mut skipped = 0usize;
-    for (pid, name) in processes {
-        if *pid == 0 || *pid == 4 || *pid == own {
-            continue;
-        }
-        let process_path =
-            crate::process_inventory::image_path(*pid).ok().map(|(p, _)| p).or_else(|| crate::system::image_path_by_pid(*pid));
-        if process_path.as_deref().is_some_and(crate::system::is_credential_store) {
-            skipped += 1;
-            continue;
-        }
-        let mut handle = unsafe { OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, 0, *pid) };
-        if handle.is_null() {
-            handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, 0, *pid) };
-        }
-        if handle.is_null() {
-            denied += 1;
-            continue;
-        }
-        let handle = crate::winutil::OwnedHandle(handle);
-        let (header, bad) = read_process_memory(handle.0, mapped.base, PAGE);
-        // Minimal and exiting processes have no readable user-mode ntdll.
-        if !bad.is_empty() {
-            denied += 1;
-            continue;
-        }
-        if PeImage::parse_mapped(&header).map(|h| h.identity) != Ok(identity) {
-            other_build += 1;
-            continue;
-        }
-        compared += 1;
-        let subject = format!("pid {pid} {name}");
-        let mut groups: Vec<OwnerGroup> = Vec::new();
-        let mut undecoded = Vec::new();
-        let mut any = false;
-        for (section, rva, len) in &sections {
-            let ours = &mapped.image[*rva as usize..*rva as usize + len];
-            let (theirs, unreadable) = read_process_memory(handle.0, mapped.base + *rva as usize, *len);
-            if !unreadable.is_empty() {
-                findings.push(
-                    Finding::new(SWEEP_MODULE, Severity::Low, &subject, format!("Part of ntdll {section} is unreadable in this process"))
-                        .detail(format!("{} range(s) could not be read.", unreadable.len())),
-                );
-            }
-            for run in diff_runs(ours, &theirs, MERGE_GAP) {
-                any = true;
-                let run_rva = rva + run.start as u32;
-                let (label, at_entry) = locate(&exports, run_rva, rva + run.end as u32);
-                // Decode at the export entry when the run touches one, else where the change starts.
-                let entry_rva = if at_entry {
-                    let after = exports.partition_point(|e| e.rva <= run_rva);
-                    exports[..after]
-                        .last()
-                        .filter(|e| run_rva - e.rva < HOOK_WINDOW)
-                        .or_else(|| exports.get(after))
-                        .map_or(run_rva, |e| e.rva)
-                } else {
-                    run_rva
-                };
-                let offset = (entry_rva - rva) as usize;
-                let address = mapped.base as u64 + u64::from(entry_rva);
-                let jump = theirs.get(offset..).and_then(|code| decode_hook(code, address));
-                let target = match jump {
-                    Some(HookJump::Direct(t)) => Some(t),
-                    Some(HookJump::Indirect(ptr)) => {
-                        let (bytes, bad) = read_process_memory(handle.0, ptr as usize, 8);
-                        bad.is_empty().then(|| u64::from_le_bytes(bytes[..8].try_into().unwrap()))
-                    }
-                    None => None,
-                };
-                let expected = show(&ours[run.start..run.end]);
-                let observed = show(&theirs[run.start..run.end]);
-                let Some(target) = target else {
-                    undecoded.push((run_rva, label, expected, observed, run.end - run.start, section.clone()));
-                    continue;
-                };
-                let owner = hook_owner(handle.0, target, &devices);
-                let (owner_class, signature) = match &owner {
-                    HookOwner::Image(path) => (Some(crate::process_inventory::classify_path(path, dirs)), cache.get(path)),
-                    _ => (None, None),
-                };
-                let (severity, owner_label, reason) = grade_hook_owner(&owner, process_path.as_deref(), owner_class, signature.as_ref());
-                let function = exports.iter().find(|e| e.rva == entry_rva).map_or(label, |e| e.name.clone());
-                match groups.iter_mut().find(|g| g.label == owner_label && g.reason == reason) {
-                    Some(g) => g.functions.push(function),
-                    None => groups.push(OwnerGroup {
-                        severity,
-                        label: owner_label,
-                        reason,
-                        functions: vec![function],
-                        first: (run_rva, expected, observed),
-                        target,
-                    }),
-                }
-            }
-        }
-        if any {
-            differing += 1;
-        }
-        for g in groups {
-            if g.severity > Severity::Info {
-                foreign += 1;
-            }
-            let count = g.functions.len();
-            let mut list: Vec<&str> = g.functions.iter().map(String::as_str).take(MAX_LISTED_FUNCTIONS).collect();
-            list.dedup();
-            let more = if count > MAX_LISTED_FUNCTIONS { format!(" and {} more", count - MAX_LISTED_FUNCTIONS) } else { String::new() };
-            findings.push(
-                Finding::new(SWEEP_MODULE, g.severity, &subject, format!("ntdll functions redirected into {}", g.label))
-                    .detail(format!(
-                        "{count} ntdll function(s) jump {} (first target 0x{:X}): {}{more}.",
-                        g.reason,
-                        g.target,
-                        list.join(", ")
-                    ))
-                    .bytes(u64::from(g.first.0), g.first.1, g.first.2),
-            );
-        }
-        let total_undecoded = undecoded.len();
-        for (run_rva, label, expected, observed, len, section) in undecoded.into_iter().take(MAX_UNDECODED_PER_PROCESS) {
-            findings.push(
-                Finding::new(SWEEP_MODULE, Severity::Medium, &subject, format!("ntdll code differs at {label} (not a recognisable jump)"))
-                    .detail(format!("{len} byte(s) in {section} at RVA 0x{run_rva:X} differ from the dashboard's own ntdll."))
-                    .bytes(u64::from(run_rva), expected, observed),
-            );
-        }
-        if total_undecoded > MAX_UNDECODED_PER_PROCESS {
-            findings.push(
-                Finding::new(SWEEP_MODULE, Severity::Medium, &subject, "Many other ntdll differences in this process")
-                    .detail(format!("{total_undecoded} differing runs are not recognisable jumps; the first {MAX_UNDECODED_PER_PROCESS} are listed.")),
-            );
-        }
-    }
-    let mut summary = format!(
-        "ntdll sweep: {compared} processes compared, {differing} modified ({foreign} with hooks not explained as the program's own code), {denied} not readable, {other_build} on another ntdll build"
-    );
-    if skipped > 0 {
-        summary.push_str(", lsass.exe skipped (credential store)");
-    }
-    findings.push(Finding::new(SWEEP_MODULE, Severity::Info, "process snapshot", "ntdll sweep summary").detail(summary.clone()));
-    sort_findings(&mut findings);
-    crate::findings::ScanReport {
-        kind: SWEEP_KIND.into(),
-        scanned_unix: now_unix(),
-        duration_ms: started.elapsed().as_millis(),
-        summary,
-        findings,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1346,13 +1145,23 @@ mod tests {
         use crate::process_inventory::PathClass;
         let valid = SignatureInfo { state: SignatureState::Valid, signer: "Example Vendor".into(), via_catalog: false, status_code: 0 };
         let unsigned = SignatureInfo { state: SignatureState::Unsigned, signer: String::new(), via_catalog: false, status_code: 0 };
-        let browser = Some(r"C:\Program Files\Example Browser\browser.exe");
         let own = HookOwner::Image(r"C:\Program Files\Example Browser\browser.exe".into());
-        assert_eq!(grade_hook_owner(&own, browser, Some(PathClass::ProgramFiles), Some(&valid)).0, Severity::Info);
+        let browser = Some(r"C:\Program Files\Example Browser\browser.exe");
+        let own_grade = grade_hook_owner(&own, browser, Some(PathClass::ProgramFiles), Some(&valid));
+        assert_eq!(own_grade.0, Severity::Low);
+        assert!(own_grade.2.contains("target memory has not been verified"));
         let av = HookOwner::Image(r"C:\Program Files\Some AV\hook64.dll".into());
         assert_eq!(grade_hook_owner(&av, browser, Some(PathClass::ProgramFiles), Some(&valid)).0, Severity::Low);
         let bad = HookOwner::Image(r"C:\Users\a\AppData\Local\Temp\x.dll".into());
         assert_eq!(grade_hook_owner(&bad, browser, Some(PathClass::TempOrDownloads), Some(&unsigned)).0, Severity::High);
+        assert_eq!(grade_hook_owner(&bad, browser, Some(PathClass::TempOrDownloads), Some(&valid)).0, Severity::Medium);
         assert_eq!(grade_hook_owner(&HookOwner::Unbacked, browser, None, None).0, Severity::Medium);
+        let user_host = Some(r"C:\Users\a\App\browser.exe");
+        let user_image = HookOwner::Image(r"C:\Users\a\App\BROWSER.EXE".into());
+        assert_eq!(grade_hook_owner(&user_image, user_host, Some(PathClass::UserWritable), Some(&valid)).0, Severity::Low);
+        assert_eq!(grade_hook_owner(&user_image, user_host, Some(PathClass::UserWritable), Some(&unsigned)).0, Severity::High);
+        let beside_host = HookOwner::Image(r"C:\Users\a\App\other-signed.dll".into());
+        assert_eq!(grade_hook_owner(&beside_host, user_host, Some(PathClass::UserWritable), Some(&valid)).0, Severity::Medium,
+            "a shared directory never proves ownership or benignness");
     }
 }

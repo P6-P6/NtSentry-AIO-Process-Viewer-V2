@@ -106,19 +106,36 @@ pub fn device_path_to_dos(device_path: &str, devices: &[(String, String)]) -> St
 
 /// SHA-256 of a file, read in 1 MiB chunks.
 pub fn sha256_file(path: &str) -> Result<String, String> {
-    use sha2::{Digest, Sha256};
     use std::io::Read;
+    use windows_sys::Win32::Security::Cryptography::*;
+    struct NativeHash { algorithm: BCRYPT_ALG_HANDLE, hash: BCRYPT_HASH_HANDLE }
+    impl Drop for NativeHash {
+        fn drop(&mut self) { unsafe {
+            if !self.hash.is_null() { BCryptDestroyHash(self.hash); }
+            if !self.algorithm.is_null() { BCryptCloseAlgorithmProvider(self.algorithm, 0); }
+        } }
+    }
+    let mut state = NativeHash { algorithm: std::ptr::null_mut(), hash: std::ptr::null_mut() };
+    if unsafe { BCryptOpenAlgorithmProvider(&mut state.algorithm, BCRYPT_SHA256_ALGORITHM, std::ptr::null(), 0) } < 0 {
+        return Err("Cannot open the Windows SHA-256 provider".into());
+    }
+    // Windows 7+ can own the hash object's allocation. The application targets
+    // Windows 10/11, and BCryptDestroyHash releases that allocation on every path.
+    if unsafe { BCryptCreateHash(state.algorithm, &mut state.hash, std::ptr::null_mut(), 0, std::ptr::null(), 0, 0) } < 0 {
+        return Err("Cannot create the Windows SHA-256 state".into());
+    }
     let mut file = std::fs::File::open(path).map_err(|e| format!("Cannot open {path}: {e}"))?;
-    let mut hasher = Sha256::new();
     let mut buffer = vec![0u8; 1 << 20];
     loop {
         let n = file.read(&mut buffer).map_err(|e| format!("Cannot read {path}: {e}"))?;
         if n == 0 {
             break;
         }
-        hasher.update(&buffer[..n]);
+        if unsafe { BCryptHashData(state.hash, buffer.as_ptr(), n as u32, 0) } < 0 { return Err("Windows SHA-256 update failed".into()); }
     }
-    Ok(hasher.finalize().iter().map(|b| format!("{b:02x}")).collect())
+    let mut digest = [0u8; 32];
+    if unsafe { BCryptFinishHash(state.hash, digest.as_mut_ptr(), digest.len() as u32, 0) } < 0 { return Err("Windows SHA-256 finalization failed".into()); }
+    Ok(digest.iter().map(|b| format!("{b:02x}")).collect())
 }
 
 pub fn sha256_hex(bytes: &[u8]) -> String {

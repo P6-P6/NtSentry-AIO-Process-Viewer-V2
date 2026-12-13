@@ -34,3 +34,8 @@ pub mod storage;
 pub mod system;
 pub mod winutil;
 pub mod worker;
+pub mod securefs;
+pub mod vault;
+pub mod broker;
+pub mod code_audit;
+pub mod install;

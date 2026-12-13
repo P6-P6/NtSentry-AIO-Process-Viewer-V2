@@ -7,7 +7,7 @@ use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 pub const ICON_SIZE: u32 = 32;
-const TOOLTIP: &str = "NtSentry AIO Process Viewer V2";
+const TOOLTIP: &str = "NtSentry AIO Process Viewer V3";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TrayAction {

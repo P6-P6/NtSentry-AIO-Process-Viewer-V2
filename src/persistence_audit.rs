@@ -140,6 +140,7 @@ pub fn assess(e: &Entry) -> Vec<Finding> {
 }
 
 pub fn scan(inv: &SystemInventory, cache: &mut SignatureCache, dirs: &KnownDirs) -> ScanReport {
+    cache.begin_scan();
     let started = Instant::now();
     let mut findings = Vec::new();
     let mut checked = 0;
@@ -188,6 +189,7 @@ pub fn scan(inv: &SystemInventory, cache: &mut SignatureCache, dirs: &KnownDirs)
     }
     sort_findings(&mut findings);
     ScanReport {
+        coverage: None,
         kind: KIND.into(),
         scanned_unix: now_unix(),
         duration_ms: started.elapsed().as_millis(),

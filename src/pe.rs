@@ -81,19 +81,19 @@ pub struct PeImage<'a> {
 }
 
 fn u16_at(data: &[u8], offset: usize) -> Result<u16, String> {
-    data.get(offset..offset + 2)
+    data.get(offset..offset.checked_add(2).ok_or("PE offset overflow")?)
         .map(|b| u16::from_le_bytes([b[0], b[1]]))
         .ok_or_else(|| format!("truncated PE: u16 at 0x{offset:X}"))
 }
 
 fn u32_at(data: &[u8], offset: usize) -> Result<u32, String> {
-    data.get(offset..offset + 4)
+    data.get(offset..offset.checked_add(4).ok_or("PE offset overflow")?)
         .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
         .ok_or_else(|| format!("truncated PE: u32 at 0x{offset:X}"))
 }
 
 fn u64_at(data: &[u8], offset: usize) -> Result<u64, String> {
-    data.get(offset..offset + 8)
+    data.get(offset..offset.checked_add(8).ok_or("PE offset overflow")?)
         .map(|b| u64::from_le_bytes(b.try_into().unwrap()))
         .ok_or_else(|| format!("truncated PE: u64 at 0x{offset:X}"))
 }
@@ -198,7 +198,7 @@ impl<'a> PeImage<'a> {
             .ok_or_else(|| format!("section {} extends past end of file", section.name))
     }
 
-    fn directory(&self, index: usize) -> Option<(u32, u32)> {
+    pub(crate) fn directory(&self, index: usize) -> Option<(u32, u32)> {
         self.directories.get(index).copied().filter(|(rva, size)| *rva != 0 && *size != 0)
     }
 
@@ -244,7 +244,7 @@ impl<'a> PeImage<'a> {
         let header = self.read_rva(table_rva, 8).ok_or("DVRT header outside image")?;
         let version = u32_at(header, 0)?;
         let size = u32_at(header, 4)? as usize;
-        let table = self.read_rva(table_rva + 8, size).ok_or("DVRT outside image")?;
+        let table = self.read_rva(table_rva.checked_add(8).ok_or("DVRT address overflow")?, size).ok_or("DVRT outside image")?;
         let mut sites = Vec::new();
         let mut unsupported = 0;
         let mut at = 0usize;
@@ -294,11 +294,12 @@ impl<'a> PeImage<'a> {
             if ordinal >= function_count {
                 continue;
             }
-            let Some(rva) = self.read_rva(functions + ordinal * 4, 4).map(|b| u32_at(b, 0).unwrap()) else {
+            let function_rva = functions.checked_add(ordinal.checked_mul(4).ok_or("export ordinal overflow")?).ok_or("export address overflow")?;
+            let Some(rva) = self.read_rva(function_rva, 4).map(|b| u32_at(b, 0).unwrap()) else {
                 continue;
             };
             // Forwarders point back into the export directory as strings.
-            if rva >= dir_rva && rva < dir_rva + dir_size {
+            if rva >= dir_rva && u64::from(rva) < u64::from(dir_rva) + u64::from(dir_size) {
                 continue;
             }
             let name_rva = u32_at(name_table, i * 4)?;
@@ -313,7 +314,7 @@ impl<'a> PeImage<'a> {
 }
 
 /// Walks base-relocation-format blocks, calling `f(rva, type)` for every entry.
-fn relocation_blocks(table: &[u8], mut f: impl FnMut(u32, u16)) -> Result<(), String> {
+pub(crate) fn relocation_blocks(table: &[u8], mut f: impl FnMut(u32, u16)) -> Result<(), String> {
     let mut at = 0usize;
     while at + 8 <= table.len() {
         let page = u32_at(table, at)?;
@@ -558,5 +559,24 @@ pub(crate) mod tests {
         let mut bytes = sample_pe();
         bytes[0x504..0x508].copy_from_slice(&4u32.to_le_bytes());
         assert!(PeImage::parse(&bytes).unwrap().relocations().is_err());
+    }
+
+    #[test]
+    fn deterministic_mutations_never_panic_the_pe_readers() {
+        let original = sample_pe();
+        let mut seed = 0x72e1_0105u32;
+        for index in 0..10000 {
+            let mut bytes = original.clone();
+            for _ in 0..4 {
+                seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5;
+                let at = seed as usize % bytes.len();
+                bytes[at] ^= (seed >> 24) as u8 | 1;
+            }
+            if index % 4 == 0 { bytes.truncate(index % original.len()); }
+            if let Ok(image) = PeImage::parse(&bytes) {
+                let _ = image.exports(); let _ = image.relocations(); let _ = image.function_overrides();
+                for section in &image.sections { let _ = image.section_bytes(section); }
+            }
+        }
     }
 }

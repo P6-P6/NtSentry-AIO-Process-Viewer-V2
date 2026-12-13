@@ -74,7 +74,9 @@ pub fn image_path_from_command(command: &str) -> Option<String> {
     let raw = if let Some(rest) = command.strip_prefix('"') {
         rest.split('"').next()?.to_string()
     } else {
-        let lower = command.to_lowercase();
+        // Extensions are ASCII. Unicode case folding can change byte lengths
+        // (for example İ -> i + combining dot), invalidating offsets into command.
+        let lower = command.to_ascii_lowercase();
         let end = IMAGE_EXTENSIONS
             .iter()
             .filter_map(|ext| {
@@ -210,6 +212,15 @@ mod tests {
             Some(r"C:\Windows\System32\rundll32.exe")
         );
         assert_eq!(image_path_from_command(""), None);
+    }
+
+    #[test]
+    fn unicode_paths_keep_their_original_byte_offsets() {
+        for path in [r"C:\İ.exe", r"C:\Users\İpek\工具.EXE", r"C:\Σ\app.exe"] {
+            for command in [path.to_string(), format!("{path} --background"), format!("\"{path}\" --background")] {
+                assert_eq!(image_path_from_command(&command).as_deref(), Some(path), "{command}");
+            }
+        }
     }
 
     /// Minimal shell link: header with HasLinkInfo, LinkInfo with an ANSI local base path.

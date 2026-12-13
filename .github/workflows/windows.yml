@@ -1,0 +1,52 @@
+name: Windows validation
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test-and-build:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustup default stable
+      - name: Clippy
+        run: ./build.ps1 clippy
+      - name: Tests
+        run: ./build.ps1 test
+      - name: Security and service tests when administrator access is available
+        run: |
+          $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+          $principal = [Security.Principal.WindowsPrincipal]::new($identity)
+          if ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+            powershell.exe -NoProfile -ExecutionPolicy Bypass -File ./build.ps1 security-test
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            ./build.ps1 service-test
+            exit $LASTEXITCODE
+          }
+          Write-Output 'Administrator-only security and service tests skipped: runner is not elevated.'
+      - name: Release build
+        run: ./build.ps1 release
+      - name: Package and verify source and binary hashes
+        run: ./Package-Release.ps1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: NtSentry-V3-windows-x64
+          path: |
+            dist/NtSentry-V3.zip
+            dist/NtSentry-V3.zip.sha256
+          if-no-files-found: error

@@ -54,11 +54,9 @@ impl Drop for TestService {
 }
 
 #[test]
+#[ignore = "requires an elevated shell; creates and removes a temporary service"]
 fn service_start_changes_and_quarantine_work_on_a_real_service() {
-    if !ntsentry::system::is_elevated() {
-        eprintln!("skipped: changing services needs elevation");
-        return;
-    }
+    assert!(ntsentry::system::is_elevated(), "run this ignored test from an elevated shell");
     let scratch = Scratch::new("service");
     std::fs::create_dir_all(&scratch.0).unwrap();
     let data = DataDir::at(scratch.0.join("data"));
@@ -84,16 +82,14 @@ fn service_start_changes_and_quarantine_work_on_a_real_service() {
     assert_eq!(service.info().start_type, "Disabled");
     let entries = quarantine::list(&data);
     assert_eq!(entries.len(), 1);
-    quarantine::restore(&data, &entries[0].id).unwrap();
+    quarantine::restore(&data, &entries[0]).unwrap();
     assert_eq!(std::fs::read(&file).unwrap(), b"MZ harmless test payload");
 }
 
 #[test]
+#[ignore = "requires an elevated shell; creates and removes a temporary service"]
 fn microsofts_own_files_are_never_quarantined() {
-    if !ntsentry::system::is_elevated() {
-        eprintln!("skipped: changing services needs elevation");
-        return;
-    }
+    assert!(ntsentry::system::is_elevated(), "run this ignored test from an elevated shell");
     let scratch = Scratch::new("servicems");
     std::fs::create_dir_all(&scratch.0).unwrap();
     let data = DataDir::at(scratch.0.join("data"));
@@ -212,6 +208,23 @@ fn every_inventory_entry_gets_an_icon() {
         commands.iter().copied().filter(|c| file_icon::small_icon(inventory::command_target(c).as_deref()).is_none()).collect();
     println!("{} icons in {:?}", commands.len(), started.elapsed());
     assert!(missing.is_empty(), "{missing:?}");
+}
+
+#[test]
+fn wow64_ntdll_uses_the_32_bit_file_and_actual_module_address() {
+    use std::os::windows::process::CommandExt;
+    let cmd = std::path::PathBuf::from(ntsentry::winutil::windows_directory().unwrap()).join(r"SysWOW64\cmd.exe");
+    assert!(cmd.exists(), "this x64 Windows validation requires WOW64");
+    struct Child(std::process::Child);
+    impl Drop for Child { fn drop(&mut self) { let _ = self.0.kill(); let _ = self.0.wait(); } }
+    let child = Child(std::process::Command::new(cmd).args(["/c", "pause"])
+        .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::null()).creation_flags(0x0800_0000).spawn().unwrap());
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let report = sweep_processes(&[(child.0.id(), "cmd.exe".into())], &mut SignatureCache::new(), &KnownDirs::detect());
+    let coverage = report.coverage.as_ref().unwrap();
+    assert_eq!(coverage.checked + coverage.partial, 1, "{}", report.summary);
+    assert!(!report.summary.contains("and 0 WOW64 images"), "{}", report.summary);
+    assert!(report.findings.iter().all(|f| f.severity < Severity::Medium), "{:#?}", report.findings);
 }
 
 #[test]

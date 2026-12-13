@@ -110,7 +110,9 @@ fn visible_columns(spec: &Spec, hidden: Option<&Vec<String>>) -> Vec<usize> {
     let cols: Vec<usize> = (0..spec.columns.len())
         .filter(|&i| hidden.is_none_or(|h| !h.iter().any(|t| t == spec.columns[i].0)))
         .collect();
-    if cols.is_empty() { (0..spec.columns.len()).collect() } else { cols }
+    // A malformed settings file must not reveal every hidden column, including
+    // command-line secrets. Keep only the first column as a usable fallback.
+    if cols.is_empty() { (0..spec.columns.len().min(1)).collect() } else { cols }
 }
 
 /// Headers and cell texts restricted to the shown columns.
@@ -120,6 +122,13 @@ fn shown_headers<'a>(spec: &'a Spec, cols: &[usize]) -> Vec<&'a str> {
 
 fn shown_texts<'a>(row: &'a Row, cols: &[usize]) -> Vec<&'a str> {
     cols.iter().map(|&i| row.cells.get(i).map_or("", |c| c.text.as_str())).collect()
+}
+
+/// Full reports include every inventory, using the same column privacy policy
+/// as copies and CSV exports, regardless of row filters or selection.
+fn report_table(spec: &Spec, rows: &[Row], hidden: Option<&Vec<String>>) -> serde_json::Value {
+    let cols = visible_columns(spec, hidden);
+    export::table_json(&shown_headers(spec, &cols), rows.iter().map(|row| shown_texts(row, &cols)))
 }
 
 /// Selected rows as tab-separated text with a header line, in table order,
@@ -264,7 +273,6 @@ fn connection_pids(selection: &Selection, marked: &HashSet<Selection>) -> Vec<u3
     pids
 }
 
-const SERVICE_NEEDS_ADMIN: &str = "Services and drivers can only be changed when NtSentry runs as administrator.";
 
 /// Services or drivers an action on `selection` covers: every selected one when
 /// the row is part of a multi-selection, else just that one.
@@ -296,8 +304,9 @@ struct ServiceChoice {
 }
 
 /// One choice per operation that would change at least one of `entries`.
-fn service_choices(entries: &[ServiceInfo], elevated: bool) -> Vec<ServiceChoice> {
+fn service_choices(entries: &[ServiceInfo], _elevated: bool) -> Vec<ServiceChoice> {
     [
+        (ServiceOp::Start, "Start"),
         (ServiceOp::Stop, "Stop"),
         (ServiceOp::Disable, "Disable"),
         (ServiceOp::EnableAutomatic, "Enable (automatic start)"),
@@ -310,9 +319,7 @@ fn service_choices(entries: &[ServiceInfo], elevated: bool) -> Vec<ServiceChoice
         let first = relevant.first()?;
         let targets: Vec<ServiceInfo> =
             relevant.iter().filter(|s| service_control::refusal(op, s).is_none()).map(|s| (*s).clone()).collect();
-        let blocked = if !elevated {
-            Some(SERVICE_NEEDS_ADMIN)
-        } else if targets.is_empty() {
+        let blocked = if targets.is_empty() {
             service_control::refusal(op, first)
         } else {
             None
@@ -512,20 +519,11 @@ impl Row {
         Row { key, cells, system: false, severity: None, has_file: false }
     }
 
-    fn texts(&self) -> Vec<&str> {
-        self.cells.iter().map(|c| c.text.as_str()).collect()
-    }
 }
 
 struct Spec {
     id: &'static str,
     columns: Vec<(&'static str, Column)>,
-}
-
-impl Spec {
-    fn headers(&self) -> Vec<&'static str> {
-        self.columns.iter().map(|(h, _)| *h).collect()
-    }
 }
 
 #[derive(Default)]
@@ -850,7 +848,11 @@ impl Dashboard {
         }
         let tab = Tab::ALL.into_iter().find(|t| t.label() == settings.last_tab).unwrap_or(Tab::Processes);
         let (notes_tx, notes_rx) = channel();
-        let quarantined = quarantine::list(&data);
+        let mut quarantined = quarantine::list(&data);
+        let vault_warning = match ntsentry::vault::current_entries() {
+            Ok(entries) => { quarantined.extend(entries); None }
+            Err(error) => Some(format!("Protected vault unavailable: {error}")),
+        };
         let mut app = Dashboard {
             ctx,
             worker,
@@ -892,7 +894,7 @@ impl Dashboard {
             notes_tx,
             notes_rx,
             filter: String::new(),
-            min_severity: Severity::Info,
+            min_severity: Severity::Medium,
             flagged_only: false,
             sorts,
             activity: Vec::new(),
@@ -915,6 +917,7 @@ impl Dashboard {
         if let Some(w) = warning {
             app.note(w);
         }
+        if let Some(warning) = vault_warning { app.note(warning); }
         app.note(app.data_folder_label());
         if app.settings.scan_on_open {
             app.scan_all();
@@ -1019,9 +1022,14 @@ impl Dashboard {
                 }
                 Event::BaselineArchived(Err(e)) => self.note(format!("Archive failed: {e}")),
                 Event::LogError(e) => self.note(format!("Log write failed: {e}")),
+                Event::ScanFailed(error) => self.note(error),
                 Event::ActionDone { ok, message } => {
                     self.note(if ok { message } else { format!("Action failed: {message}") });
                     self.quarantine = quarantine::list(&self.data);
+                    match ntsentry::vault::current_entries() {
+                        Ok(entries) => self.quarantine.extend(entries),
+                        Err(error) => self.note(format!("Protected vault unavailable: {error}")),
+                    }
                     self.refresh_now();
                 }
                 Event::Live(result) => {
@@ -1184,6 +1192,7 @@ impl Dashboard {
                 ("Module", Column::initial(110.0)),
                 ("Subject", Column::initial(170.0)),
                 ("Finding", Column::initial(320.0)),
+                ("Evidence", Column::initial(125.0)),
                 ("RVA", Column::initial(80.0)),
                 ("Expected", Column::initial(130.0)),
                 ("Observed", Column::initial(130.0)),
@@ -1207,6 +1216,7 @@ impl Dashboard {
                         Cell::text(&f.module),
                         Cell::text(&f.subject),
                         Cell::text(&f.title),
+                        Cell::text(match f.confidence { ntsentry::findings::Confidence::Heuristic => "Rule-based indicator", ntsentry::findings::Confidence::DirectObservation => "Observed bytes" }),
                         f.offset.map_or_else(Cell::empty, |o| Cell::num(format!("0x{o:X}"), o as f64).mono()),
                         Cell::text(f.expected.clone().unwrap_or_default()).mono(),
                         Cell::text(f.observed.clone().unwrap_or_default()).mono(),
@@ -1710,12 +1720,16 @@ impl Dashboard {
                 });
             }
             RowAction::Restore(id) => {
-                let path = self.quarantine.iter().find(|q| q.id == id).map(|q| q.original_path.clone()).unwrap_or_default();
+                let Some(entry) = self.quarantine.iter().find(|q| q.id == id).cloned() else {
+                    self.note("The quarantine entry is no longer listed. Refresh before restoring.");
+                    return;
+                };
+                let path = &entry.original_path;
                 self.confirm = Some(Confirm {
                     title: "Restore from quarantine?".into(),
                     text: format!("{path}\n\nThe file is written back to its original location. Nothing existing is overwritten."),
                     button: "Restore",
-                    actions: vec![Action::Restore { id }],
+                    actions: vec![Action::Restore { entry: Box::new(entry) }],
                 });
             }
             RowAction::SetStartup(entries, disable) => {
@@ -1760,6 +1774,11 @@ impl Dashboard {
                     items => format!("{} items", items.len()),
                 };
                 let (title, effect, button) = match op {
+                    ServiceOp::Start => (
+                        format!("Start {subject}?"),
+                        "Windows starts this ordinary service now after protected-helper approval. Drivers are never started by this tool.",
+                        "Start",
+                    ),
                     ServiceOp::Stop => (
                         format!("Stop {subject}?"),
                         "Windows stops this now. Programs or hardware that depend on it may stop working. \
@@ -1787,7 +1806,7 @@ impl Dashboard {
                         format!("Stop, disable and quarantine {subject}?"),
                         "Each item is stopped and set to Disabled, then its file is moved into quarantine (verified copy, \
                          original deleted). Microsoft's own files are refused, and if an item cannot be stopped nothing \
-                         changes for it. To undo, restore the file from the Quarantine tab and enable the item again.",
+                         changes for it. Restore from the Quarantine tab also restores its recorded startup configuration. Starting it is a separate action.",
                         "Stop and quarantine",
                     ),
                 };
@@ -2119,6 +2138,8 @@ impl Dashboard {
                     vec![
                         ("Finding", f.title.clone()),
                         ("Severity", f.severity.label().into()),
+                        ("Evidence basis", match f.confidence { ntsentry::findings::Confidence::Heuristic => "Heuristic indicator; no direct byte evidence is attached", ntsentry::findings::Confidence::DirectObservation => "Direct byte observation; this does not by itself establish malicious intent" }.into()),
+                        ("Limitations", f.limitations.join("\n")),
                         ("New since previous scan", yes_no(self.new_keys.contains(&f.stable_key()))),
                         ("Module", f.module.clone()),
                         ("Subject", f.subject.clone()),
@@ -2233,7 +2254,12 @@ impl Dashboard {
                         ("SHA-256", q.sha256.clone()),
                         ("Process", q.process.clone()),
                         ("Signature", q.signature.clone()),
-                        ("Stored in", quarantine::quarantine_dir(&self.data).join(&q.id).display().to_string()),
+                        ("Original removal recorded", yes_no(q.original_removed)),
+                        ("Storage protection", if q.protected { "Administrator-owned protected vault" } else { "Legacy user-writable storage; never restored with elevation" }.into()),
+                        ("Stored in", if q.protected {
+                            ntsentry::securefs::process_sid(std::process::id()).and_then(|sid| ntsentry::vault::root_for_sid(&sid))
+                                .map(|root| root.join("quarantine").join(&q.id).display().to_string()).unwrap_or_default()
+                        } else { quarantine::quarantine_dir(&self.data).join(&q.id).display().to_string() }),
                     ],
                 ))
             }
@@ -2561,11 +2587,13 @@ impl Dashboard {
         for tab in Tab::ALL {
             let spec = Self::tab_spec(tab);
             let rows = self.tab_rows(tab);
-            tables.insert(spec.id.into(), export::table_json(&spec.headers(), rows.iter().map(|r| r.texts())));
+            tables.insert(spec.id.into(), report_table(&spec, &rows, self.settings.hidden_columns.get(spec.id)));
         }
         let report = serde_json::json!({
             "generated_utc": format_utc(now_unix()),
             "tool": "ntsentry",
+            "version": env!("CARGO_PKG_VERSION"),
+            "schema_version": 2,
             "integrity": self.integrity,
             "process_scan": self.process_scan,
             "ntdll_sweep": self.reports.get(integrity_monitor::SWEEP_KIND),
@@ -2610,6 +2638,10 @@ impl Dashboard {
                     if let Err(e) = open_location(&log.display().to_string()) {
                         self.note(e);
                     }
+                    ui.close();
+                }
+                if ui.button("Review interrupted protected actions…").clicked() {
+                    self.worker.send_live(LiveCommand::Act(Action::ReviewRecovery));
                     ui.close();
                 }
                 ui.separator();
@@ -2967,7 +2999,7 @@ impl Dashboard {
                     ui.label("Administrator");
                 } else {
                     ui.label(RichText::new("Not running as administrator").color(severity_color(Severity::Medium))).on_hover_text(
-                        "Some processes, services and drivers can't be read. Right-click NtSentry > Run as administrator to see everything.",
+                        "Some processes, services and drivers can't be read. Running as administrator may improve access; protected processes can still be unreadable.",
                     );
                 }
             });
@@ -2982,9 +3014,9 @@ impl Dashboard {
             Some(r) => {
                 let status = r.findings.iter().map(|f| f.severity).max().unwrap_or(Severity::Info);
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new(format!("ntdll: {}", if status >= Severity::Medium { status.label() } else { "OK" }))
+                    ui.label(RichText::new(format!("Local ntdll: {}", if status >= Severity::Medium { status.label() } else { "no warnings" }))
                         .color(severity_color(status))
-                        .strong());
+                        .strong()).on_hover_text("This describes NtSentry's own ntdll mapping. Cross-process coverage is listed separately below.");
                     ui.label(format!(
                         "{} · signature {} · disk-vs-memory runs {} · baseline {} · scanned {}",
                         r.ntdll_path,
@@ -3017,9 +3049,13 @@ impl Dashboard {
                 ));
             }
         });
-        let extra: Vec<&str> = EXTRA_SCANS.iter().filter_map(|(k, _)| self.reports.get(k)).map(|r| r.summary.as_str()).collect();
-        if !extra.is_empty() {
-            ui.label(RichText::new(extra.join("  ·  ")).weak());
+        for (kind, _) in EXTRA_SCANS {
+            if let Some(report) = self.reports.get(kind) {
+                ui.horizontal_wrapped(|ui| {
+                    ui.strong(if kind == persistence_audit::KIND { "Persistence:" } else { "Scan coverage:" });
+                    ui.label(&report.summary).on_hover_text("Unreadable and excluded processes are outside the result of this scan.");
+                });
+            }
         }
     }
 
@@ -3786,7 +3822,22 @@ mod tests {
         let hidden = vec!["PID".to_string()];
         assert_eq!(visible_columns(&spec, Some(&hidden)), vec![1]);
         let all = vec!["PID".to_string(), "Name".to_string()];
-        assert_eq!(visible_columns(&spec, Some(&all)), vec![0, 1], "never hide every column");
+        assert_eq!(visible_columns(&spec, Some(&all)), vec![0], "never reveal hidden columns as a fallback");
+    }
+
+    #[test]
+    fn full_report_excludes_hidden_command_line_secrets() {
+        let spec = Spec { id: "processes", columns: vec![("PID", Column::auto()), ("Command line", Column::auto())] };
+        let rows = vec![Row::new(Selection::Process(42), vec![Cell::text("42"), Cell::text("app.exe --token=SECRET")])];
+        let hidden = vec!["Command line".to_string()];
+        let report = report_table(&spec, &rows, Some(&hidden));
+        assert_eq!(report[0]["PID"], "42");
+        assert!(report[0].get("Command line").is_none());
+        assert!(!report.to_string().contains("SECRET"));
+        let included = report_table(&spec, &rows, None);
+        assert_eq!(included[0]["Command line"], "app.exe --token=SECRET");
+        let all = vec!["PID".to_string(), "Command line".to_string()];
+        assert!(!report_table(&spec, &rows, Some(&all)).to_string().contains("SECRET"));
     }
 
     #[test]
